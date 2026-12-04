@@ -1,0 +1,86 @@
+name: build
+
+on:
+  push:
+    branches: [windows]
+  schedule:
+    - cron: "30 21 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git ls-remote https://github.com/deblasis/wintty refs/heads/windows | cut -f1)
+          [ -n "$sha" ]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" != schedule ] || ! gh release view tip --repo "${{ github.repository }}" --json assets --jq '.assets[].name' | grep -q -- "-g${sha::7}-"; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: deblasis/wintty
+          ref: ${{ needs.check.outputs.sha }}
+
+      - uses: mlugg/setup-zig@v2
+
+      - uses: actions/setup-dotnet@v6
+
+      - name: Build ghostty.dll
+        run: zig build -Dapp-runtime=none -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+
+      - name: Restore
+        run: dotnet restore windows/Ghostty.sln /p:Platform=x64 /p:RestoreLockedMode=true
+
+      - name: Publish the WinUI 3 app shell
+        run: dotnet publish windows/Ghostty/Ghostty.csproj -c Release -r win-x64 /p:Platform=x64 --no-restore
+
+      - name: Archive
+        id: archive
+        run: |
+          $version = (Select-String -Path build.zig.zon -Pattern '\.version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $archive = "wintty-$version-g$("${{ needs.check.outputs.sha }}".Substring(0, 7))-x86_64_v3.7z"
+          7z a -mx=9 '-xr!*.pdb' $archive ./windows/Ghostty/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/publish/*
+          "path=$archive" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.archive.outputs.path }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.archive.outputs.path }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete tip --repo ${{ github.repository }} --cleanup-tag --yes
+          gh release create tip ${{ steps.archive.outputs.path }} --repo ${{ github.repository }} --target ${{ github.sha }} --title tip --notes "OSS Build from https://github.com/deblasis/wintty/commit/${{ needs.check.outputs.sha }}"
