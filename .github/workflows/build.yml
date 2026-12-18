@@ -47,6 +47,15 @@ jobs:
           repository: deblasis/wintty
           ref: ${{ needs.check.outputs.sha }}
 
+      - name: Patch TESTSEAM block
+        shell: bash
+        run: |
+          f=windows/Ghostty/Controls/TerminalControl.xaml.cs
+          if awk '/^#if TESTSEAM/{s=1} /^#endif/{s=0} s && /SurfacePixelMetrics\(\)/{f=1} END{exit !f}' "$f"; then
+            sed -i -e '/TestSeamCompositionScale => /a #endif' \
+                   -e '/void NudgeSurfaceResize(/,/^    }/{/^    }/a #if TESTSEAM' -e '}' "$f"
+          fi
+
       - uses: mlugg/setup-zig@v2
 
       - uses: actions/setup-dotnet@v6
